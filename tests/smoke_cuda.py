@@ -337,10 +337,42 @@ def run_suite(ctx, ModuleCls, cubin_dir):
     assert np.max(np.abs(got_xno - ref_xn.astype(np.float32))) < 5e-3, "Fused x_norm mismatch"
     assert np.array_equal(got_ti1, ref_ti1), f"Fused router ids mismatch: {got_ti1} vs {ref_ti1}"
     assert float(np.max(np.abs(got_tw1 - ref_tw1))) < 2e-4, "Fused router w mismatch"
-    print(f"[PASS 8/8] Wave 3 Fused 64-CTA Add+RMSNorm+Router+Top4 (exact ids, w_err={float(np.max(np.abs(got_tw1 - ref_tw1))):.6f})")
+    print(f"[PASS 8/9] Wave 3 Fused 64-CTA Add+RMSNorm+Router+Top4 (exact ids, w_err={float(np.max(np.abs(got_tw1 - ref_tw1))):.6f})")
     passed += 1
 
-    print(f"\nALL {passed}/8 LFM2.5-24B-A2B NATIVE CUDA SMOKE SUITES PASSED!")
+    # --- Test 9: On-GPU Top-64 + Top-P + Temperature Sampler ---
+    lg_s = np.full((V,), -10.0, dtype=np.float32)
+    hot = [1234, 5678, 9012, 34567]
+    for idx_h, htok in enumerate(hot):
+        lg_s[htok] = 10.0 - idx_h * 0.2
+    d_lgs = ctx.malloc(lg_s.nbytes); ctx.write_vram(d_lgs, lg_s.tobytes())
+    d_scfg = ctx.malloc(16)
+    d_sid  = ctx.malloc(4)
+    fn_smp = m_ops.kernels["lfm25_sample_top64_f32"]
+
+    # Greedy (temp=0.0) must match exact argmax 1234
+    ctx.write_vram(d_scfg, struct.pack("<ffII", 0.0, 1.0, 50, 42))
+    ctx.write_vram(d_pos, struct.pack("<i", 7))
+    ctx.launch(fn_smp, (1, 1, 1), (256, 1, 1), 0, struct.pack("<QQQQi", d_lgs, d_sid, d_scfg, d_pos, V))
+    ctx.synchronize()
+    g0 = struct.unpack("<i", ctx.read_vram(d_sid, 4))[0]
+    assert g0 == 1234, f"Greedy sample mismatch: {g0}"
+
+    # Stochastic (temp=0.8) across 16 positions must pick only from hot set and show diversity
+    picks = set()
+    for p_i in range(16):
+        ctx.write_vram(d_scfg, struct.pack("<ffII", 0.8, 0.95, 50, 1337))
+        ctx.write_vram(d_pos, struct.pack("<i", p_i))
+        ctx.launch(fn_smp, (1, 1, 1), (256, 1, 1), 0, struct.pack("<QQQQi", d_lgs, d_sid, d_scfg, d_pos, V))
+        ctx.synchronize()
+        pk = struct.unpack("<i", ctx.read_vram(d_sid, 4))[0]
+        assert pk in hot, f"Unexpected low-prob sample {pk}"
+        picks.add(pk)
+    assert len(picks) >= 2, f"Expected diverse samples, got {picks}"
+    print(f"[PASS 9/9] On-GPU Top-64+Top-P+Temp Sampler (greedy={g0}, diverse_picks={sorted(picks)})")
+    passed += 1
+
+    print(f"\nALL {passed}/9 LFM2.5-24B-A2B NATIVE CUDA SMOKE SUITES PASSED!")
 
 
 def main():

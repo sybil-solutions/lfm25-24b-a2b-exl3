@@ -347,6 +347,7 @@ class Lfm25Engine:
     self.k_spec_verify = ko["lfm25_spec_verify_greedy"]
     self.k_chain_step  = ko["lfm25_chain_step"]
     self.k_fused_rt_m1 = ko["lfm25_add_rmsnorm_router_64_top4_m1"]
+    self.k_sample_top64 = ko["lfm25_sample_top64_f32"]
 
     ka = m_attn.kernels
     self.k_attn_dec_q8   = ka["lfm25_attn_decode_split_q8"]
@@ -600,6 +601,7 @@ class Lfm25Engine:
       "moe_ids":   alloc_sc(Mmax * self.TOP_K * 4),
       "moe_w":     alloc_sc(Mmax * self.TOP_K * 4),
       "router_tmp": alloc_sc(256 * 4),
+      "samp_cfg":   alloc_sc(64),
       "moe_g":     alloc_sc(Mmax * self.TOP_K * self.I_MOE * 2),
       "moe_u":     alloc_sc(Mmax * self.TOP_K * self.I_MOE * 2),
       "moe_out":   alloc_sc(Mmax * self.TOP_K * self.H * 4),
@@ -932,7 +934,7 @@ class Lfm25Engine:
   # --------------------------------------------------------------------------
   # Full 40-Layer Forward Graph Builder
   # --------------------------------------------------------------------------
-  def _emit_forward_body(self, M: int, do_logits: bool, last_row_only: bool, is_spec_verify: bool):
+  def _emit_forward_body(self, M: int, do_logits: bool, last_row_only: bool, is_spec_verify: bool, use_sampler: bool = False):
     s = self.s
     H, eps = self.H, self.RMS_EPS
 
@@ -1068,8 +1070,12 @@ class Lfm25Engine:
                         struct.pack("<QQii", s["logits"], s["pred_ids"], self.V, self.V))
       else:
         self._exl3_dense(self.w_lm_head, s["x_norm"], s["logits"], M, fp32_out=True)
-        self.ctx.launch(self.k_argmax, (M, 1, 1), (256, 1, 1), 0,
-                        struct.pack("<QQii", s["logits"], s["pred_ids"], self.V, self.V))
+        if use_sampler and M == 1:
+          self.ctx.launch(self.k_sample_top64, (1, 1, 1), (256, 1, 1), 0,
+                          struct.pack("<QQQQi", s["logits"], s["pred_ids"], s["samp_cfg"], s["d_pos"], self.V))
+        else:
+          self.ctx.launch(self.k_argmax, (M, 1, 1), (256, 1, 1), 0,
+                          struct.pack("<QQii", s["logits"], s["pred_ids"], self.V, self.V))
         if is_spec_verify:
           self.ctx.launch(self.k_spec_verify, (1, 1, 1), (1, 1, 1), 0,
                           struct.pack("<QQQi", s["d_toks"], s["pred_ids"], s["out_state"], M))
@@ -1083,7 +1089,7 @@ class Lfm25Engine:
                     struct.pack("<QQQi", self.d_io_va, s["d_state"], s["out_state"], n_io))
     self._emit_forward_body(M, do_logits=do_logits, last_row_only=last_row_only, is_spec_verify=is_spec_verify)
 
-  def _emit_chain_m1(self, B: int):
+  def _emit_chain_m1(self, B: int, use_sampler: bool = False):
     s = self.s
     self.ctx.launch(self.k_copy_i32, (1, 1, 1), (32, 1, 1), 0,
                     struct.pack("<QQQi", self.d_io_va, s["d_state"], s["out_state"], 2))
@@ -1091,7 +1097,7 @@ class Lfm25Engine:
     eos0 = eos_list[0] if len(eos_list) > 0 else 124900
     eos1 = eos_list[1] if len(eos_list) > 1 else eos0
     for step_idx in range(B):
-      self._emit_forward_body(1, do_logits=True, last_row_only=False, is_spec_verify=False)
+      self._emit_forward_body(1, do_logits=True, last_row_only=False, is_spec_verify=False, use_sampler=use_sampler)
       self.ctx.launch(self.k_chain_step, (1, 1, 1), (1, 1, 1), 0,
                       struct.pack("<QQQiii", s["pred_ids"], s["d_state"], s["out_state"], step_idx, eos0, eos1))
 
@@ -1101,7 +1107,13 @@ class Lfm25Engine:
       return g
     self.ctx.pending = []
     if key[0] == "chain":
-      self._emit_chain_m1(int(key[1]))
+      self._emit_chain_m1(int(key[1]), use_sampler=False)
+    elif key[0] == "chain_samp":
+      self._emit_chain_m1(int(key[1]), use_sampler=True)
+    elif key[0] == "m1_samp":
+      self.ctx.launch(self.k_copy_i32, (1, 1, 1), (32, 1, 1), 0,
+                      struct.pack("<QQQi", self.d_io_va, self.s["d_state"], self.s["out_state"], 2))
+      self._emit_forward_body(1, do_logits=True, last_row_only=False, is_spec_verify=False, use_sampler=True)
     else:
       M, do_logits, last_row_only, is_spec = key
       self._emit_forward(M, do_logits=do_logits, last_row_only=last_row_only, is_spec_verify=is_spec)
@@ -1200,15 +1212,23 @@ class Lfm25Engine:
     self.cur_pos += 1
     return nxt
 
-  def step_chain(self, tok_id: int, B: int) -> list[int]:
+  def step_chain(self, tok_id: int, B: int, use_sampler: bool = False) -> list[int]:
     assert 2 <= B <= 8
     self._stage_io(self.cur_pos, [tok_id])
-    g = self._get_graph(("chain", B))
+    g = self._get_graph(("chain_samp" if use_sampler else "chain", B))
     raw = self._launch_and_read(g, self.s["out_state"], (3 + B) * 4)
     vals = struct.unpack(f"<{3 + B}i", raw)
     new_pos, n_em = vals[0], vals[1]
     self.cur_pos = new_pos
     return list(vals[3 : 3 + n_em])
+
+  def step_m1_sampled(self, tok_id: int) -> int:
+    self._stage_io(self.cur_pos, [tok_id])
+    g = self._get_graph(("m1_samp",))
+    raw = self._launch_and_read(g, self.s["pred_ids"], 4)
+    nxt = struct.unpack("<i", raw)[0]
+    self.cur_pos += 1
+    return nxt
 
   def step_verify(self, toks: list[int]) -> tuple[list[int], int]:
     M = len(toks)
@@ -1313,11 +1333,18 @@ class Lfm25Engine:
     cur_tok = first_tok
     rounds = 0
     spec_rounds = 0
-    rng = np.random.default_rng() if temperature > 1e-6 else None
+    greedy = (temperature <= 1e-6) and (repetition_penalty == 1.0)
+    gpu_sampled = (not greedy) and (repetition_penalty == 1.0)
+    rng = np.random.default_rng() if (not greedy) else None
+    if gpu_sampled:
+      seed_u32 = int(time.time_ns() ^ (len(prompt_ids) * 2654435761)) & 0xffffffff
+      self.ctx.write_vram(
+        self.s["samp_cfg"],
+        struct.pack("<ffII", float(temperature), float(top_p), int(top_k), seed_u32),
+      )
 
     while len(generated) < max_tokens and self.cur_pos < self.max_ctx - 8:
       rem = max_tokens - len(generated)
-      greedy = (temperature <= 1e-6) and (repetition_penalty == 1.0)
       draft = self.drafter.propose(eos) if (use_spec and rem > 1) else []
       if draft:
         draft = draft[: min(len(draft), rem - 1, self.max_ctx - 2 - self.cur_pos)]
@@ -1336,9 +1363,9 @@ class Lfm25Engine:
             break
         if hit_eos:
           break
-      elif greedy and self.chain_steps >= 2 and rem >= self.chain_steps and (self.cur_pos + self.chain_steps) < (self.max_ctx - 2):
+      elif (greedy or gpu_sampled) and self.chain_steps >= 2 and rem >= self.chain_steps and (self.cur_pos + self.chain_steps) < (self.max_ctx - 2):
         B = self.chain_steps
-        emitted = self.step_chain(cur_tok, B)
+        emitted = self.step_chain(cur_tok, B, use_sampler=gpu_sampled)
         rounds += 1
         self.drafter.append(emitted)
         hit_eos = False
@@ -1352,7 +1379,9 @@ class Lfm25Engine:
         if hit_eos:
           break
       else:
-        if not greedy:
+        if gpu_sampled:
+          nxt = self.step_m1_sampled(cur_tok)
+        elif not greedy:
           lg = self.step_m1(cur_tok, return_logits=True)
           nxt = self.sample_logits(
             lg, temperature=temperature, top_k=top_k, top_p=top_p,

@@ -291,9 +291,24 @@ def make_handler(engine: Lfm25Engine, lock: threading.Lock, model_id: str):
         self._send_json(400, {"error": f"Invalid JSON: {e}"})
         return
 
-      if self.path in ("/v1/chat/completions", "/chat/completions"):
+      path = self.path.split("?", 1)[0]
+      if path in ("/tokenize", "/v1/tokenize", "/v1/token/encode"):
+        text = body.get("text")
+        if text is None:
+          text = body.get("prompt")
+        if text is None:
+          text = body.get("content", "")
+        if not isinstance(text, str):
+          self._send_json(400, {"error": "text/prompt/content must be a string"})
+          return
+        enc = tok.encode(text, add_special_tokens=False)
+        ids = enc.ids if hasattr(enc, "ids") else list(enc)
+        self._send_json(200, {"tokens": ids, "count": len(ids), "length": len(ids)})
+        return
+
+      if path in ("/v1/chat/completions", "/chat/completions"):
         self._handle_chat(body)
-      elif self.path in ("/v1/completions", "/completions"):
+      elif path in ("/v1/completions", "/completions"):
         self._handle_completions(body)
       else:
         self._send_json(404, {"error": f"Unknown path {self.path}"})
@@ -301,7 +316,7 @@ def make_handler(engine: Lfm25Engine, lock: threading.Lock, model_id: str):
     def _handle_chat(self, body: dict):
       messages = body.get("messages") or []
       tools = body.get("tools")
-      max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 2048)
+      max_tokens = int(body.get("max_completion_tokens") or body.get("max_tokens") or 4096)
       temperature = float(body.get("temperature", 0.0))
       top_p = float(body.get("top_p", 1.0))
       top_k = int(body.get("top_k", 50))
@@ -376,7 +391,9 @@ def make_handler(engine: Lfm25Engine, lock: threading.Lock, model_id: str):
       in_tool = False
       tool_buf = ""
       tool_calls: list[dict] = []
-      prev_text = ""
+      # O(1) incremental UTF-8 safe streaming decoder (avoids O(N^2) full-sequence decode!)
+      pending_ids: list[int] = []
+      tail_text = ""
       trimmed_after_think = False
       hit_stop = False
 
@@ -388,19 +405,23 @@ def make_handler(engine: Lfm25Engine, lock: threading.Lock, model_id: str):
           if tid in engine.eos_ids:
             break
           gen_ids.append(tid)
-          cur_text = tok.decode(gen_ids, skip_special_tokens=False)
-          piece = cur_text[len(prev_text):]
-          prev_text = cur_text
+          pending_ids.append(tid)
+          decoded = tok.decode(pending_ids, skip_special_tokens=False)
+          if "\ufffd" in decoded and len(pending_ids) < 6:
+            continue
+          piece = decoded
+          pending_ids.clear()
           if not piece:
             continue
 
-          # Check stop sequences
-          for sseq in stop_seqs:
-            if sseq and sseq in cur_text:
-              hit_stop = True
+          if stop_seqs:
+            tail_text = (tail_text + piece)[-128:]
+            for sseq in stop_seqs:
+              if sseq and sseq in tail_text:
+                hit_stop = True
+                break
+            if hit_stop:
               break
-          if hit_stop:
-            break
 
           if state_think:
             if THINK_END in piece:
