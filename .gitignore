@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+models/
+data/
+tinygrad/
+host/*.so
+host/*.dylib
+host/*.dll
+cubins/sm_*/
+*.log
+.DS_Store
